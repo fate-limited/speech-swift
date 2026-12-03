@@ -98,6 +98,8 @@ from misaki (Kokoro's reference library, Apache 2.0; see
 
 `Tests/KokoroTTSTests/KokoroSuffixRuleTests.swift`: unit tests for all of the
 above, using small dictionaries in a temporary folder (no download needed).
+`Tests/KokoroTTSTests/KokoroG2PE2ETests.swift`: checks the guesser against 20
+dictionary words (downloads only the guesser files; fails without change 1).
 
 ## Known differences from misaki not addressed here
 
