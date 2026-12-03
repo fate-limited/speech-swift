@@ -1,3 +1,5 @@
+// Modified for Book To Voice (fate-limited/speech-swift): see CHANGES.md.
+
 import CoreML
 import Foundation
 import NaturalLanguage
@@ -23,6 +25,11 @@ public final class KokoroPhonemizer {
 
     /// Silver dictionary (lower-confidence entries).
     private var silverDict: [String: DictEntry] = [:]
+
+    /// True when the British dictionaries (`gb_gold.json`, `gb_silver.json`)
+    /// are loaded. The suffix rules then use British endings: no American
+    /// "t" flap, and "ɪ" rather than "ᵻ" in "-es" and "-ed".
+    public private(set) var usesBritishDictionaries = false
 
     /// German pronunciation dictionary (`dict_de.json`), loaded with the
     /// German voice bundles. Empty for the multilingual bundle, where the
@@ -87,6 +94,12 @@ public final class KokoroPhonemizer {
     }
 
     /// Load pronunciation dictionaries from directory.
+    ///
+    /// With `british: true` this reads misaki's `gb_gold.json` and
+    /// `gb_silver.json`, which are not part of the Hugging Face model
+    /// repositories: the caller must put them in `directory` first. The
+    /// dictionaries are replaced, not added to, so only one set is in memory;
+    /// entries from `addPronunciations` are discarded and must be added again.
     public func loadDictionaries(from directory: URL, british: Bool = false) throws {
         let prefix = british ? "gb" : "us"
         let goldURL = directory.appendingPathComponent("\(prefix)_gold.json")
@@ -95,6 +108,7 @@ public final class KokoroPhonemizer {
         if FileManager.default.fileExists(atPath: goldURL.path) {
             goldDict = try parseDictionary(from: goldURL)
             growDictionary(&goldDict)
+            usesBritishDictionaries = british
         }
         if FileManager.default.fileExists(atPath: silverURL.path) {
             silverDict = try parseDictionary(from: silverURL)
@@ -417,16 +431,33 @@ public final class KokoroPhonemizer {
         case "the": return "ðə"
         case "a":
             if pos == "Determiner" { return "ɐ" }
-            return "eɪ"
+            // The letter "A": Kokoro's vocabulary writes the "ay" sound as
+            // the single symbol "A" (as the dictionaries do), not "eɪ".
+            return "ˈA"
         case "an": return "ən"
         case "to": return "tʊ"
-        case "of": return "ʌv"
-        case "i": return "aɪ"
+        case "of": return usesBritishDictionaries ? "ɒv" : "ʌv"
+        // "I" is the single symbol "I" in Kokoro's vocabulary, with
+        // secondary stress, as misaki writes it; "aɪ" is two other sounds.
+        case "i": return "ˌI"
         default: return nil
         }
     }
 
     // MARK: - Suffix Stemming
+    //
+    // The -s, -ed and -ing rules are ported from misaki (Kokoro's reference
+    // G2P library), `misaki/en.py`: `Lexicon.stem_s`/`_s`, `stem_ed`/`_ed` and
+    // `stem_ing`/`_ing`. Copyright hexgrad, Apache License 2.0; see
+    // ThirdPartyNotices/misaki.txt. Changes from misaki: a word counts as known
+    // only if it is in the gold or silver dictionary; "-ed" and "-ing" build on
+    // a word's verb pronunciation when it has one (so "lived" uses the verb
+    // "live", not the adjective); and speech-swift's "-ied" → "-y" and
+    // doubled-consonant "-ed" steps are kept, after misaki's own.
+
+    /// Sounds after which an American "t" becomes a flap ("ɾ") before an
+    /// unstressed vowel: misaki's `US_TAUS`.
+    private static let usFlapAfter: Set<Character> = Set("AIOWYiuæɑəɛɪɹʊʌ")
 
     private func stemAndLookup(_ word: String) -> String? {
         if let result = stemS(word) { return result }
@@ -435,76 +466,130 @@ public final class KokoroPhonemizer {
         return nil
     }
 
+    private func isKnown(_ word: String) -> Bool {
+        goldDict[word] != nil || silverDict[word] != nil
+    }
+
+    /// A known word's sounds, preferring its verb pronunciation if it has one.
+    private func verbSounds(_ word: String) -> String? {
+        lookupDict(word, pos: "VERB")
+    }
+
+    /// "-s": try the word minus "s" first (so "ambulances" is built from
+    /// "ambulance"), then minus "es", then "-ies" → "-y".
     private func stemS(_ word: String) -> String? {
-        guard word.hasSuffix("s") && word.count > 2 else { return nil }
-        if word.hasSuffix("ies") {
-            let stem = String(word.dropLast(3)) + "y"
-            if let phonemes = lookupDict(stem, pos: nil) { return phonemes + "z" }
+        guard word.count >= 3, word.hasSuffix("s") else { return nil }
+        let stem: String
+        if !word.hasSuffix("ss"), isKnown(String(word.dropLast())) {
+            stem = String(word.dropLast())
+        } else if word.count > 4, word.hasSuffix("es"), !word.hasSuffix("ies"), isKnown(String(word.dropLast(2))) {
+            stem = String(word.dropLast(2))
+        } else if word.count > 4, word.hasSuffix("ies"), isKnown(String(word.dropLast(3)) + "y") {
+            stem = String(word.dropLast(3)) + "y"
+        } else {
+            return nil
         }
-        if word.hasSuffix("es") && word.count > 3 {
-            let stem = String(word.dropLast(2))
-            if let phonemes = lookupDict(stem, pos: nil) {
-                let last = phonemes.last
-                if last == "s" || last == "z" || last == "ʃ" || last == "ʒ" { return phonemes + "ɪz" }
-                return phonemes + "z"
-            }
-        }
-        let stem = String(word.dropLast(1))
-        if let phonemes = lookupDict(stem, pos: nil) {
-            let voiceless: Set<Character> = ["p", "t", "k", "f", "θ"]
-            if let last = phonemes.last, voiceless.contains(last) { return phonemes + "s" }
-            return phonemes + "z"
-        }
-        return nil
+        return lookupDict(stem, pos: nil).flatMap(sEnding)
     }
 
+    /// misaki `_s`: "s" after p t k f θ; an extra syllable after s z ʃ ʒ ʧ ʤ;
+    /// otherwise "z".
+    func sEnding(_ stem: String) -> String? {
+        guard let last = stem.last else { return nil }
+        if "ptkfθ".contains(last) { return stem + "s" }
+        if "szʃʒʧʤ".contains(last) { return stem + (usesBritishDictionaries ? "ɪ" : "ᵻ") + "z" }
+        return stem + "z"
+    }
+
+    /// "-ed": try the word minus "d" first (so "completed" is built from
+    /// "complete" and "hated" from "hate", not "hat"), then minus "ed", then
+    /// "-ied" → "-y", then a doubled final consonant ("planned" → "plan").
     private func stemEd(_ word: String) -> String? {
-        guard word.hasSuffix("ed") && word.count > 3 else { return nil }
-        if word.hasSuffix("ied") {
-            let stem = String(word.dropLast(3)) + "y"
-            if let phonemes = lookupDict(stem, pos: nil) { return phonemes + "d" }
-        }
-        let stemEd = String(word.dropLast(2))
-        if stemEd.count >= 2 {
-            let chars = Array(stemEd)
-            if chars[chars.count - 1] == chars[chars.count - 2] {
-                let dedoubled = String(stemEd.dropLast(1))
-                if let phonemes = lookupDict(dedoubled, pos: nil) {
-                    return phonemes + edSuffix(phonemes)
-                }
+        guard word.count >= 4, word.hasSuffix("d") else { return nil }
+        var stem: String?
+        if !word.hasSuffix("dd"), isKnown(String(word.dropLast())) {
+            stem = String(word.dropLast())
+        } else if word.count > 4, word.hasSuffix("ed"), !word.hasSuffix("eed"), isKnown(String(word.dropLast(2))) {
+            stem = String(word.dropLast(2))
+        } else if word.hasSuffix("ied"), isKnown(String(word.dropLast(3)) + "y") {
+            stem = String(word.dropLast(3)) + "y"
+        } else if word.hasSuffix("ed") {
+            let chars = Array(word.dropLast(2))
+            if chars.count >= 2, chars[chars.count - 1] == chars[chars.count - 2] {
+                let undoubled = String(chars.dropLast())
+                if isKnown(undoubled) { stem = undoubled }
             }
         }
-        if let phonemes = lookupDict(stemEd, pos: nil) {
-            return phonemes + edSuffix(phonemes)
-        }
-        return nil
+        guard let stem else { return nil }
+        return verbSounds(stem).flatMap(edEnding)
     }
 
-    private func edSuffix(_ phonemes: String) -> String {
-        let last = phonemes.last
-        if last == "t" || last == "d" { return "ɪd" }
-        let voiceless: Set<Character> = ["p", "k", "f", "θ", "s", "ʃ"]
-        if let l = last, voiceless.contains(l) { return "t" }
-        return "d"
+    /// misaki `_ed`: "t" after p k f θ ʃ s ʧ; an extra syllable after d and
+    /// t, where an American t after a vowel or r becomes the flap
+    /// ("completed" → kəmplˈiɾᵻd); otherwise "d".
+    func edEnding(_ stem: String) -> String? {
+        guard let last = stem.last else { return nil }
+        if "pkfθʃsʧ".contains(last) { return stem + "t" }
+        if last == "d" { return stem + (usesBritishDictionaries ? "ɪ" : "ᵻ") + "d" }
+        if last != "t" { return stem + "d" }
+        let chars = Array(stem)
+        if usesBritishDictionaries || chars.count < 2 { return stem + "ɪd" }
+        if Self.usFlapAfter.contains(chars[chars.count - 2]) { return String(stem.dropLast()) + "ɾᵻd" }
+        return stem + "ᵻd"
     }
 
+    /// "-ing": the word minus "ing", then plus "e" ("making" → "make"), then
+    /// a doubled final consonant or "-cking" ("running" → "run").
     private func stemIng(_ word: String) -> String? {
-        guard word.hasSuffix("ing") && word.count > 4 else { return nil }
-        let stem = String(word.dropLast(3))
-        if stem.count >= 2 {
-            let chars = Array(stem)
-            if chars[chars.count - 1] == chars[chars.count - 2] {
-                let dedoubled = String(stem.dropLast(1))
-                if let phonemes = lookupDict(dedoubled, pos: nil) { return phonemes + "ɪŋ" }
-            }
+        guard word.count >= 5, word.hasSuffix("ing") else { return nil }
+        let base = String(word.dropLast(3))
+        let stem: String
+        if word.count > 5, isKnown(base) {
+            stem = base
+        } else if isKnown(base + "e") {
+            stem = base + "e"
+        } else if word.count > 5, Self.endsWithDoubledConsonantIng(word), isKnown(String(word.dropLast(4))) {
+            stem = String(word.dropLast(4))
+        } else {
+            return nil
         }
-        if let phonemes = lookupDict(stem, pos: nil) { return phonemes + "ɪŋ" }
-        let stemE = stem + "e"
-        if let phonemes = lookupDict(stemE, pos: nil) { return phonemes + "ɪŋ" }
-        return nil
+        return verbSounds(stem).flatMap(ingEnding)
+    }
+
+    /// misaki's `([bcdgklmnprstvxz])\1ing$|cking$`.
+    static func endsWithDoubledConsonantIng(_ word: String) -> Bool {
+        if word.hasSuffix("cking") { return true }
+        let chars = Array(word.dropLast(3))
+        guard chars.count >= 2, let last = chars.last, chars[chars.count - 2] == last else { return false }
+        return "bcdgklmnprstvxz".contains(last)
+    }
+
+    /// misaki `_ing`: "ɪŋ", with the American flap after a vowel or r
+    /// ("getting" → ɡˈɛɾɪŋ). British stems ending in "ə" or "ː" are left to
+    /// the guesser, as misaki does (it would need a linking "r").
+    func ingEnding(_ stem: String) -> String? {
+        guard let last = stem.last else { return nil }
+        if usesBritishDictionaries {
+            if last == "ə" || last == "ː" { return nil }
+            return stem + "ɪŋ"
+        }
+        let chars = Array(stem)
+        if last == "t", chars.count > 1, Self.usFlapAfter.contains(chars[chars.count - 2]) {
+            return String(stem.dropLast()) + "ɾɪŋ"
+        }
+        return stem + "ɪŋ"
     }
 
     // MARK: - BART G2P Neural Fallback
+
+    /// The G2P model is a BART export, and BART's learned position embeddings
+    /// reserve their first two rows: position `i` is row `i + 2` (the table
+    /// has 66 rows for 64 positions). The exported encoder adds this offset
+    /// itself; the exported decoder takes `position_ids` as given, so they must
+    /// start at 2. Starting them at 0 shifts every position and the guesses
+    /// come out garbled (0.8% of dictionary words guessed exactly, against
+    /// 67.5% with the offset).
+    static let g2pDecoderPositionOffset = 2
 
     /// Use the CoreML BART encoder-decoder to phonemize an OOV word.
     private func bartG2P(_ word: String) -> String? {
@@ -546,7 +631,7 @@ public final class KokoroPhonemizer {
             var decoderIds: [Int32] = [Int32(g2pBosId)]
             let maxDecLen = 64
 
-            for step in 0..<maxDecLen {
+            for _ in 0..<maxDecLen {
                 let decLen = decoderIds.count
 
                 let decInput = try MLMultiArray(shape: [1, decLen as NSNumber], dataType: .int32)
@@ -555,7 +640,7 @@ public final class KokoroPhonemizer {
 
                 let posIds = try MLMultiArray(shape: [1, decLen as NSNumber], dataType: .int32)
                 let posPtr = posIds.dataPointer.assumingMemoryBound(to: Int32.self)
-                for i in 0..<decLen { posPtr[i] = Int32(i) }
+                for i in 0..<decLen { posPtr[i] = Int32(i + Self.g2pDecoderPositionOffset) }
 
                 let mask = try MLMultiArray(shape: [1, decLen as NSNumber, decLen as NSNumber], dataType: .float32)
                 let maskPtr = mask.dataPointer.assumingMemoryBound(to: Float.self)
@@ -577,21 +662,25 @@ public final class KokoroPhonemizer {
                     break
                 }
 
-                // Greedy: take argmax of last position
+                // Greedy: take argmax of last position. Read through the
+                // array's strides rather than assuming [1, decLen, vocab] is
+                // packed: Core ML may pad rows on some devices.
                 let vocabSize = logits.shape.last!.intValue
-                let lastOffset = step * vocabSize
+                let strides = logits.strides.map(\.intValue)
+                let lastOffset = (decLen - 1) * strides[strides.count - 2]
+                let vocabStride = strides[strides.count - 1]
                 var maxId = 0
                 var maxVal: Float = -.infinity
                 if logits.dataType == .float16 {
                     let lPtr = logits.dataPointer.assumingMemoryBound(to: Float16.self)
                     for v in 0..<vocabSize {
-                        let val = Float(lPtr[lastOffset + v])
+                        let val = Float(lPtr[lastOffset + v * vocabStride])
                         if val > maxVal { maxVal = val; maxId = v }
                     }
                 } else {
                     let lPtr = logits.dataPointer.assumingMemoryBound(to: Float.self)
                     for v in 0..<vocabSize {
-                        let val = lPtr[lastOffset + v]
+                        let val = lPtr[lastOffset + v * vocabStride]
                         if val > maxVal { maxVal = val; maxId = v }
                     }
                 }

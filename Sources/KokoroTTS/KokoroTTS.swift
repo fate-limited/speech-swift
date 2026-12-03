@@ -1,3 +1,5 @@
+// Modified for Book To Voice (fate-limited/speech-swift): see CHANGES.md.
+
 import CoreML
 import Foundation
 import AudioCommon
@@ -314,6 +316,24 @@ public final class KokoroTTSModel {
     public func addPronunciations(_ entries: [String: String]) {
         phonemizer.addPronunciations(entries)
     }
+
+    /// Switches English between the American dictionaries (`us_gold.json`,
+    /// `us_silver.json`, loaded by `fromPretrained`) and the British ones
+    /// (misaki's `gb_gold.json` and `gb_silver.json`), read from `directory`.
+    /// Use British for the British voices (`bf_*`, `bm_*`), which Kokoro was
+    /// trained to read with British pronunciations.
+    ///
+    /// The British files are not in the Hugging Face model repositories:
+    /// download them into `directory` first. Missing files leave the current
+    /// dictionaries in place. Replacing the dictionaries discards entries from
+    /// `addPronunciations`, so register those again afterwards. Not
+    /// synchronized: call it while no `synthesize` is running.
+    public func loadDictionaries(from directory: URL, british: Bool) throws {
+        try phonemizer.loadDictionaries(from: directory, british: british)
+    }
+
+    /// True after `loadDictionaries(from:british: true)` found the British files.
+    public var usesBritishDictionaries: Bool { phonemizer.usesBritishDictionaries }
 
     // MARK: - Helpers
 
