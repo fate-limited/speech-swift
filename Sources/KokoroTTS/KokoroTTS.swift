@@ -72,6 +72,75 @@ public final class KokoroTTSModel {
     /// long and is split and rendered again.
     static let outputTailGuardSamples = 4800
 
+    /// One pass of the voice model, for diagnostics: exactly what it was given.
+    public struct ModelCall: Sendable, Equatable {
+        /// The text of this pass (a whole chunk, or a piece of one after a retry split).
+        public let text: String
+        /// The phonemes the voice received (symbols outside its vocabulary removed).
+        public let phonemes: String
+        /// Tokens including the start and end markers.
+        public let tokenCount: Int
+        /// Length of the audio this pass produced, in samples.
+        public let samples: Int
+        /// True when the pass was thrown away because its speech ran past the
+        /// 5 s window, and the text rendered again as smaller pieces.
+        public let overran: Bool
+    }
+
+    /// The passes `text` would be rendered in (before any overrun retry),
+    /// with their phonemes and token counts. Doesn't run the model.
+    public func plannedCalls(for text: String, language: String = "en") -> [ModelCall] {
+        let chunks = Self.chunkPlan(
+            text, countTokens: { self.phonemizer.tokenize($0, maxLength: .max, language: language).count },
+            capacity: min(config.maxPhonemeLength, Self.inputSlots))
+        return chunks.map { chunk in
+            ModelCall(
+                text: chunk, phonemes: phonemizer.voicePhonemes(for: chunk, language: language),
+                tokenCount: phonemizer.tokenize(chunk, maxLength: .max, language: language).count,
+                samples: 0, overran: false)
+        }
+    }
+
+    /// Token count for `text` in one pass, start and end markers included.
+    /// A text over `chunkTokenBudget` is cut into several passes.
+    public func tokenCount(for text: String, language: String = "en") -> Int {
+        phonemizer.tokenize(text, maxLength: .max, language: language).count
+    }
+
+    /// The phonemes the voice receives for `text` in one pass.
+    public func phonemes(for text: String, language: String = "en") -> String {
+        phonemizer.voicePhonemes(for: text, language: language)
+    }
+
+    /// The English words and marks of `text` with their grammar tags and
+    /// sounds, for explaining a pronunciation.
+    public func englishTokens(for text: String) -> [KokoroPhonemizer.EnglishToken] {
+        phonemizer.englishTokens(text)
+    }
+
+    /// Most tokens one pass takes before speech-swift cuts the text into
+    /// several passes (about 5 s of speech at 1×).
+    public static var passTokenBudget: Int { chunkTokenBudget }
+
+    /// Like `synthesize`, and also returns every model pass that was run.
+    public func synthesizeReporting(
+        text: String,
+        voice: String = "af_heart",
+        language: String = "en",
+        speed: Float = 1.0
+    ) throws -> (audio: [Float], calls: [ModelCall]) {
+        var audio: [Float] = []
+        callLog = []
+        defer { callLog = nil }
+        try synthesizeChunks(text: text, voice: voice, language: language, speed: speed) { samples, _ in
+            audio.append(contentsOf: samples)
+        }
+        return (audio, callLog ?? [])
+    }
+
+    /// Collects passes during `synthesizeReporting`.
+    private var callLog: [ModelCall]?
+
     /// Synthesize speech from text.
     ///
     /// The text is split into chunks of up to 56 phoneme tokens, about what
@@ -178,6 +247,9 @@ public final class KokoroTTSModel {
         var unsplit: [Float]?
         if ids.count <= capacity {
             let pass = try runModel(tokenIds: ids, network: network, style: style, speed: speed)
+            callLog?.append(ModelCall(
+                text: text, phonemes: phonemizer.voicePhonemes(for: text), tokenCount: ids.count,
+                samples: pass.audio.count, overran: pass.overran))
             if !pass.overran { return [pass.audio] }
             unsplit = pass.audio
         }

@@ -94,17 +94,67 @@ from misaki (Kokoro's reference library, Apache 2.0; see
 - With British dictionaries, the suffix rules use British endings (no flap,
   "ɪ" not "ᵻ"), and "of" is "ɒv".
 
+### 5. Start and end markers: Kokoro's silent 0, not ";" and ":"
+
+`Phonemizer.swift`, `bosId` / `eosId`.
+
+- **Bug:** every call was sent as `[1, …, 2]`. In Kokoro's vocabulary 1 is
+  ";" and 2 is ":" (it has no symbol 0). Kokoro's own `KModel.forward` wraps
+  the phonemes in 0 at both ends (`[[0, *input_ids, 0]]`). So the voice read
+  every sentence as "; He closed the door. :", and a colon at the end means
+  "more is coming": sentence ends came out unfinished, often rising.
+- **Fix:** both markers are 0. The G2P guesser keeps its own 1 / 2.
+- **Effect** (28 English voices × 4 statements, measured on the Mac with
+  Book To Voice's `tools/voice-check`): sentence ends fall further below the
+  sentence's average pitch (−3.2 → −3.7 semitones), and end above it in 6 of
+  112 clips instead of 11. Repeat runs differ by about 0.4 semitones (the
+  voice adds random noise), so this is a real but modest improvement. A short
+  lift on the very last sound remains in some voices (af_heart, af_bella,
+  am_adam); it doesn't change with this fix.
+
+### 6. Real punctuation reaches the voice
+
+`Phonemizer.swift`, `splitWords`, `punctuationToPhoneme`.
+
+- Passed through: `, . ! ? ; : … ( ) “ ”` (all in Kokoro's vocabulary).
+- "..." becomes "…"; "--", "–" and "―" become "—"; a hyphen with spaces
+  around it is a dash, one inside a word is silent.
+- A straight `"` becomes “ or ” by position; `[ ]` become `( )`.
+
+### 7. Context rules from misaki (grammar and the next word)
+
+`Phonemizer.swift`, `englishTokens`, `resolveEntry`, `specialCase`,
+`tagWords`, `refineTag`. Ported from misaki (Apache 2.0).
+
+- Words are resolved right to left, so each knows whether the next sound is a
+  vowel and whether it ends a phrase.
+- "the" is "ði" before a vowel sound; "to" is "tʊ" before a vowel, "tə"
+  before a consonant and stressed at the end of a phrase; "a", "an", "in",
+  "am", "by", "of", "used to" follow misaki.
+- Words with a stressed form (`None` in the dictionary: "can", "will") get it
+  at the end of a phrase.
+- Apple's part-of-speech tags are mapped to the dictionary's Penn tags (NN,
+  VB, JJ, RB…), so "read", "live" and "close" pick the right entry. "read"
+  after "will", "to" or at the start of a sentence is present; after "was",
+  "had" or in narration it is past ("rɛd").
+
+### 8. Reporting what each model pass was given
+
+`KokoroTTS.swift`: `ModelCall`, `synthesizeReporting`, `plannedCalls`,
+`tokenCount(for:)`, `phonemes(for:)`, `englishTokens(for:)`,
+`passTokenBudget`. Lets the app log the exact text, phonemes and token count
+of every pass, and plan its own cuts with real token counts.
+
 ### Tests
 
-`Tests/KokoroTTSTests/KokoroSuffixRuleTests.swift`: unit tests for all of the
-above, using small dictionaries in a temporary folder (no download needed).
+`Tests/KokoroTTSTests/KokoroSuffixRuleTests.swift` (changes 2–4) and
+`KokoroContextRuleTests.swift` (changes 5–7): unit tests using small
+dictionaries in a temporary folder (no download needed).
 `Tests/KokoroTTSTests/KokoroG2PE2ETests.swift`: checks the guesser against 20
 dictionary words (downloads only the guesser files; fails without change 1).
 
 ## Known differences from misaki not addressed here
 
-- Part-of-speech tags from Apple's tagger ("Verb", "Noun") never match the
-  dictionary's keys ("VERB", "NOUN"), so words with several pronunciations
-  ("read", "live", "close") always get the default one in running text.
-- "the" and "to" don't change before a vowel; contractions are expanded;
-  curly quotes, dashes and ellipses are dropped before the voice sees them.
+- Apple's tagger is not misaki's spaCy tagger, so tags are sometimes wrong;
+  past and present "read" use a simple rule (change 7).
+- Contractions are expanded.

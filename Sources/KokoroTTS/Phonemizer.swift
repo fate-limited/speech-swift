@@ -7,6 +7,9 @@ import NaturalLanguage
 /// Multilingual phonemizer for Kokoro TTS.
 ///
 /// English: dictionary lookup → suffix stemming → CoreML BART G2P fallback.
+/// Words are tagged one by one and resolved from the end of the text to the
+/// start (as misaki does), so pronunciations can depend on grammar ("I live",
+/// "a live show") and on the next word ("the apple", "to go").
 /// Chinese/Japanese/Italian: dedicated language-specific phonemizers.
 /// French/Spanish/Portuguese/Hindi: pronunciation dictionary + rule-based G2P.
 /// German: number/abbreviation normalization, `dict_de.json` (shipped with the
@@ -56,10 +59,16 @@ public final class KokoroPhonemizer {
     public let padId: Int = 0
 
     /// Start-of-sequence token ID.
-    public let bosId: Int = 1
+    ///
+    /// Book To Voice fix: 0, as in Kokoro's own `KModel.forward`
+    /// (`[[0, *input_ids, 0]]`). Kokoro's vocabulary has no symbol 0 and uses
+    /// 1 for ";" and 2 for ":", so the earlier 1 / 2 made every call read as
+    /// "; … :" and the voice ended each sentence on an unfinished, rising note.
+    /// (The G2P model has its own start/end ids: `g2pBosId` / `g2pEosId`.)
+    public let bosId: Int = 0
 
-    /// End-of-sequence token ID.
-    public let eosId: Int = 2
+    /// End-of-sequence token ID (0, see `bosId`).
+    public let eosId: Int = 0
 
     /// Dictionary entry: either a simple phoneme string or POS-tagged heteronym.
     enum DictEntry {
@@ -207,6 +216,25 @@ public final class KokoroPhonemizer {
 
     /// Convert text to phoneme token IDs using language-appropriate phonemizer.
     public func tokenize(_ text: String, maxLength: Int = 510, language: String = "en") -> [Int] {
+        ids(forPhonemes: phonemes(for: text, language: language), maxLength: maxLength)
+    }
+
+    /// The token IDs for a phoneme string: start marker, one ID per symbol
+    /// the voice knows (others are dropped), end marker.
+    public func ids(forPhonemes phonemes: String, maxLength: Int = 510) -> [Int] {
+        var ids = [bosId]
+        for char in phonemes {
+            if let id = vocab[String(char)] { ids.append(id) }
+        }
+        ids.append(eosId)
+        if ids.count > maxLength {
+            ids = Array(ids.prefix(maxLength - 1)) + [eosId]
+        }
+        return ids
+    }
+
+    /// The phoneme string `tokenize` would turn into IDs.
+    public func phonemes(for text: String, language: String = "en") -> String {
         let phonemes: String
         switch language {
         case "zh", "cmn", "chinese", "mandarin":
@@ -228,25 +256,13 @@ public final class KokoroPhonemizer {
         default:
             phonemes = textToPhonemes(text)
         }
+        return phonemes
+    }
 
-        var ids = [bosId]
-
-        // Tokenize IPA string character by character
-        for char in phonemes {
-            let s = String(char)
-            if let id = vocab[s] {
-                ids.append(id)
-            }
-            // Unknown chars silently dropped
-        }
-
-        ids.append(eosId)
-
-        if ids.count > maxLength {
-            ids = Array(ids.prefix(maxLength - 1)) + [eosId]
-        }
-
-        return ids
+    /// The phonemes the voice will actually receive: `phonemes` without the
+    /// symbols missing from its vocabulary.
+    public func voicePhonemes(for text: String, language: String = "en") -> String {
+        String(phonemes(for: text, language: language).filter { vocab[String($0)] != nil })
     }
 
     /// Pad token IDs to a fixed length.
@@ -373,69 +389,159 @@ public final class KokoroPhonemizer {
     // MARK: - Text-to-Phoneme Pipeline
 
     func textToPhonemes(_ text: String) -> String {
-        let normalized = normalizeText(text)
-        let words = splitWords(normalized)
-        let posTagged = tagPOS(normalized)
+        englishTokens(text).map(\.phonemes).joined()
+    }
 
-        var result = ""
-        for word in words {
-            if word.allSatisfy({ $0.isWhitespace }) {
-                result += " "
-                continue
-            }
-            if word.allSatisfy({ $0.isPunctuation || $0.isSymbol }) {
-                if let mapped = punctuationToPhoneme(word) {
-                    result += mapped
+    /// One word, space or punctuation mark of English text, with its grammar
+    /// tag (Penn Treebank style, as misaki's spaCy tags) and its sounds.
+    public struct EnglishToken: Sendable, Equatable {
+        public enum Kind: Sendable { case word, space, punctuation }
+        public let text: String
+        public let kind: Kind
+        public let tag: String?
+        public internal(set) var phonemes: String
+    }
+
+    /// The text's words and marks with their sounds. Words are resolved from
+    /// the end of the text to the start, as misaki does, so a word can depend
+    /// on the one after it: "the" and "to" before a vowel, and the stressed
+    /// forms some dictionary words use at the end of a phrase ("I can." →
+    /// kˈæn, "I can go" → kæn).
+    public func englishTokens(_ text: String) -> [EnglishToken] {
+        let normalized = normalizeText(text)
+        let pieces = splitWords(normalized)
+        let tags = tagWords(normalized, pieces: pieces)
+        var tokens: [EnglishToken] = pieces.enumerated().map { index, piece in
+            let kind: EnglishToken.Kind = piece.text.allSatisfy(\.isWhitespace) ? .space
+                : piece.text.allSatisfy({ $0.isPunctuation || $0.isSymbol }) ? .punctuation : .word
+            return EnglishToken(text: piece.text, kind: kind, tag: kind == .word ? tags[index] : nil, phonemes: "")
+        }
+        var context = WordContext()
+        for index in tokens.indices.reversed() {
+            switch tokens[index].kind {
+            case .space:
+                tokens[index].phonemes = " "
+            case .punctuation:
+                let mark = punctuationToPhoneme(tokens[index].text, previous: index > 0 ? pieces[index - 1].text : nil,
+                                                next: index + 1 < pieces.count ? pieces[index + 1].text : nil)
+                tokens[index].phonemes = mark ?? ""
+                // A pause mark ends the phrase; quotes don't (misaki's NON_QUOTE_PUNCTS).
+                if let mark, mark.contains(where: { Self.phraseEndMarks.contains($0) }) {
+                    context = WordContext()
                 }
-                continue
-            }
-            let pos = posTagged[word.lowercased()]
-            if let phonemes = resolveWord(word, pos: pos) {
-                result += phonemes
+            case .word:
+                let tag = refineTag(tokens[index].tag, word: tokens[index].text, at: index, in: tokens)
+                let phonemes = resolveWord(tokens[index].text, pos: tag, context: context) ?? ""
+                tokens[index].phonemes = phonemes
+                context = WordContext(after: phonemes, word: tokens[index].text, previous: context)
             }
         }
-        return result
+        return tokens
     }
+
+    /// What follows a word, for the rules that depend on it (misaki's `TokenContext`).
+    struct WordContext {
+        /// True if the next word starts with a vowel sound, false if with a
+        /// consonant, nil at the end of a phrase (before . , ; — and so on).
+        var futureVowel: Bool?
+        /// True if the next word is "to".
+        var futureTo = false
+
+        init() {}
+
+        init(after phonemes: String, word: String, previous: WordContext) {
+            futureVowel = previous.futureVowel
+            for c in phonemes {
+                if KokoroPhonemizer.vowelSounds.contains(c) { futureVowel = true; break }
+                if KokoroPhonemizer.consonantSounds.contains(c) { futureVowel = false; break }
+                if KokoroPhonemizer.phraseEndMarks.contains(c) { futureVowel = nil; break }
+            }
+            futureTo = word.lowercased() == "to"
+        }
+    }
+
+    /// misaki's `VOWELS`, `CONSONANTS` and the pause marks of `NON_QUOTE_PUNCTS`.
+    static let vowelSounds: Set<Character> = Set("AIOQWYaiuæɑɒɔəɛɜɪʊʌᵻ")
+    static let consonantSounds: Set<Character> = Set("bdfhjklmnpstvwzðŋɡɹɾʃʒʤʧθ")
+    static let phraseEndMarks: Set<Character> = Set(";:,.!?—…")
 
     // MARK: - Word Resolution
 
-    private func resolveWord(_ word: String, pos: String?) -> String? {
+    private func resolveWord(_ word: String, pos: String?, context: WordContext = WordContext()) -> String? {
         let lower = word.lowercased()
-        if let special = specialCase(lower, pos: pos) { return special }
-        if let entry = lookupDict(lower, pos: pos) { return entry }
+        if let special = specialCase(lower, pos: pos, context: context) { return special }
+        if let entry = lookupDict(lower, pos: pos, context: context) { return entry }
         if let stemmed = stemAndLookup(lower) { return stemmed }
         if let g2p = bartG2P(lower) { return g2p }
         return lower
     }
 
-    private func lookupDict(_ word: String, pos: String?) -> String? {
-        if let entry = goldDict[word] { return resolveEntry(entry, pos: pos) }
-        if let entry = silverDict[word] { return resolveEntry(entry, pos: pos) }
+    private func lookupDict(_ word: String, pos: String?, context: WordContext? = nil) -> String? {
+        if let entry = goldDict[word] { return resolveEntry(entry, pos: pos, context: context) }
+        if let entry = silverDict[word] { return resolveEntry(entry, pos: pos, context: context) }
         return nil
     }
 
-    private func resolveEntry(_ entry: DictEntry, pos: String?) -> String {
+    /// misaki's `Lexicon.lookup` for words with several pronunciations: the
+    /// stressed "None" form at the end of a phrase, else the exact tag
+    /// ("VBD"), else its parent ("VERB"), else "DEFAULT".
+    private func resolveEntry(_ entry: DictEntry, pos: String?, context: WordContext? = nil) -> String {
         switch entry {
         case .simple(let phonemes):
             return phonemes
         case .heteronym(let posMap):
+            if let context, context.futureVowel == nil, let stressed = posMap["None"] { return stressed }
             if let pos, let phonemes = posMap[pos] { return phonemes }
+            if let parent = Self.parentTag(pos), let phonemes = posMap[parent] { return phonemes }
             return posMap["DEFAULT"] ?? posMap.values.first ?? ""
         }
     }
 
+    /// misaki's `get_parent_tag`: VB* → VERB, NN* → NOUN, RB* → ADV, JJ* → ADJ.
+    static func parentTag(_ tag: String?) -> String? {
+        guard let tag else { return nil }
+        if tag.hasPrefix("VB") { return "VERB" }
+        if tag.hasPrefix("NN") { return "NOUN" }
+        if tag.hasPrefix("RB") || tag.hasPrefix("ADV") { return "ADV" }
+        if tag.hasPrefix("JJ") || tag.hasPrefix("ADJ") { return "ADJ" }
+        return tag
+    }
+
     // MARK: - Special Cases
 
-    private func specialCase(_ word: String, pos: String?) -> String? {
+    /// Ported from misaki's `get_special_case` (Apache 2.0; see
+    /// ThirdPartyNotices/misaki.txt).
+    private func specialCase(_ word: String, pos: String?, context: WordContext = WordContext()) -> String? {
         switch word {
-        case "the": return "ðə"
+        case "the":
+            // "thee" before a vowel sound: "the apple", "the hour".
+            return context.futureVowel == true ? "ði" : "ðə"
         case "a":
-            if pos == "Determiner" { return "ɐ" }
+            if pos == "DT" { return "ɐ" }
             // The letter "A": Kokoro's vocabulary writes the "ay" sound as
             // the single symbol "A" (as the dictionaries do), not "eɪ".
             return "ˈA"
-        case "an": return "ən"
-        case "to": return "tʊ"
+        case "an": return "ɐn"
+        case "to":
+            // "tuh" before a consonant, "too" before a vowel; the dictionary's
+            // own form at the end of a phrase ("where to?").
+            switch context.futureVowel {
+            case true?: return "tʊ"
+            case false?: return "tə"
+            case nil: return lookupDict("to", pos: nil) ?? "tˈu"
+            }
+        case "in":
+            // Stressed at the end of a phrase ("come in.") or when not a preposition.
+            return (context.futureVowel == nil || pos != "IN" ? "ˈ" : "") + "ɪn"
+        case "am":
+            if context.futureVowel == nil { return lookupDict("am", pos: nil) ?? "ˈæm" }
+            return "ɐm"
+        case "by":
+            return Self.parentTag(pos) == "ADV" ? "bˈI" : nil
+        case "used":
+            // "used to" (a past habit, or "get used to") is "yoost".
+            guard let entry = goldDict["used"], case .heteronym(let forms) = entry else { return nil }
+            return context.futureTo ? forms["VBD"] : forms["DEFAULT"]
         case "of": return usesBritishDictionaries ? "ɒv" : "ʌv"
         // "I" is the single symbol "I" in Kokoro's vocabulary, with
         // secondary stress, as misaki writes it; "aɪ" is two other sounds.
@@ -733,51 +839,146 @@ public final class KokoroPhonemizer {
         return result.trimmingCharacters(in: .whitespaces)
     }
 
-    private func splitWords(_ text: String) -> [String] {
-        var words: [String] = []
-        var current = ""
-        for char in text {
-            if char.isWhitespace {
-                if !current.isEmpty { words.append(current); current = "" }
-                words.append(" ")
-            } else if char.isPunctuation || char.isSymbol {
-                if !current.isEmpty { words.append(current); current = "" }
-                words.append(String(char))
-            } else {
-                current.append(char)
-            }
-        }
-        if !current.isEmpty { words.append(current) }
-        return words
+    /// A piece of text from `splitWords`, with where it starts (in characters).
+    struct TextPiece {
+        let text: String
+        let offset: Int
     }
 
-    private func punctuationToPhoneme(_ text: String) -> String? {
+    /// Words, single spaces and single punctuation marks, in order. Three
+    /// dots become one ellipsis, and "--" one dash.
+    func splitWords(_ text: String) -> [TextPiece] {
+        var pieces: [TextPiece] = []
+        var current = ""
+        var currentStart = 0
+        let chars = Array(text)
+        var index = 0
+        func flush() {
+            if !current.isEmpty { pieces.append(TextPiece(text: current, offset: currentStart)); current = "" }
+        }
+        while index < chars.count {
+            let char = chars[index]
+            if char.isWhitespace {
+                flush()
+                pieces.append(TextPiece(text: " ", offset: index))
+            } else if char.isPunctuation || char.isSymbol {
+                flush()
+                if char == ".", index + 2 < chars.count, chars[index + 1] == ".", chars[index + 2] == "." {
+                    pieces.append(TextPiece(text: "…", offset: index))
+                    index += 3
+                    continue
+                }
+                if char == "-", index + 1 < chars.count, chars[index + 1] == "-" {
+                    pieces.append(TextPiece(text: "—", offset: index))
+                    index += 2
+                    continue
+                }
+                pieces.append(TextPiece(text: String(char), offset: index))
+            } else {
+                if current.isEmpty { currentStart = index }
+                current.append(char)
+            }
+            index += 1
+        }
+        flush()
+        return pieces
+    }
+
+    /// The symbol the voice gets for a punctuation mark, or nil if it's not
+    /// spoken. Kokoro was trained on misaki's output, which keeps
+    /// `; : , . ! ? — … " “ ” ( )`, so these all reach the voice and shape
+    /// its pauses and intonation. A hyphen inside a word ("well-known") is
+    /// silent; one standing between spaces is a dash.
+    private func punctuationToPhoneme(_ text: String, previous: String? = nil, next: String? = nil) -> String? {
         switch text {
-        case ",": return ","
-        case ".": return "."
-        case "!": return "!"
-        case "?": return "?"
-        case ";": return ";"
-        case ":": return ":"
-        case "-": return "-"
-        case "'": return "'"
+        case ",", ".", "!", "?", ";", ":", "…", "(", ")", "“", "”":
+            return text
+        case "—", "–", "―":
+            return "—"
+        case "-":
+            let spaced = (previous == nil || previous == " ") && (next == nil || next == " ")
+            return spaced ? "—" : nil
+        case "\"":
+            // A straight quote opens after a space (or at the start), else closes.
+            return previous == nil || previous == " " || previous == "(" ? "“" : "”"
+        case "[": return "("
+        case "]": return ")"
         default: return nil
         }
     }
 
     // MARK: - POS Tagging
 
-    private func tagPOS(_ text: String) -> [String: String] {
-        var result = [String: String]()
+    /// A Penn Treebank-style tag for each word piece (nil for spaces and
+    /// marks), from Apple's word classes. misaki's dictionaries file their
+    /// alternative pronunciations under these tags (VERB, NOUN, ADJ, ADV, DT,
+    /// VBD…). Each word is tagged where it stands, so "I live" and "a live
+    /// show" get different tags.
+    func tagWords(_ text: String, pieces: [TextPiece]) -> [String?] {
+        var tagAtOffset: [Int: String] = [:]
         tagger.string = text
-        let range = text.startIndex..<text.endIndex
-        tagger.enumerateTags(in: range, unit: .word, scheme: .lexicalClass) { tag, tokenRange in
-            let word = String(text[tokenRange]).lowercased()
-            if let tag { result[word] = tag.rawValue }
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass,
+                             options: [.omitWhitespace, .omitPunctuation]) { tag, range in
+            if let tag, let penn = Self.pennTag(tag) {
+                tagAtOffset[text.distance(from: text.startIndex, to: range.lowerBound)] = penn
+            }
             return true
         }
-        return result
+        return pieces.map { tagAtOffset[$0.offset] }
     }
+
+    static func pennTag(_ tag: NLTag) -> String? {
+        switch tag {
+        case .noun: return "NN"
+        case .verb: return "VB"
+        case .adjective: return "JJ"
+        case .adverb: return "RB"
+        case .pronoun: return "PRP"
+        case .determiner: return "DT"
+        case .preposition: return "IN"
+        case .particle: return "RP"
+        case .conjunction: return "CC"
+        case .number: return "CD"
+        case .interjection: return "UH"
+        case .classifier, .idiom, .otherWord: return nil
+        default: return nil
+        }
+    }
+
+    /// Apple's tagger doesn't tell past from present, but a few dictionary
+    /// words need it ("read": rˈid / rˈɛd; "wound": wˈund / wˈWnd). A verb
+    /// is the base form (the dictionary's DEFAULT) after "to", a modal or
+    /// "do", after "let"/"please", or as the first word of a sentence (an
+    /// order: "Read this."); otherwise, in a book's usual past-tense
+    /// narration, it's past (VBD). After "have"/"be" forms it's a past
+    /// participle (VBN).
+    func refineTag(_ tag: String?, word: String, at index: Int, in tokens: [EnglishToken]) -> String? {
+        guard tag == "VB", Self.tenseSensitiveWords.contains(word.lowercased()) else { return tag }
+        var previousWord: String?
+        var position = index - 1
+        while position >= 0 {
+            let token = tokens[position]
+            if token.kind == .word { previousWord = token.text.lowercased(); break }
+            if token.kind == .punctuation, Self.phraseEndMarks.contains(where: { token.text.contains($0) }) { break }
+            position -= 1
+        }
+        guard let previous = previousWord?.replacingOccurrences(of: "\u{02BC}", with: "'")
+            .replacingOccurrences(of: "\u{2019}", with: "'") else { return "VB" }
+        if Self.baseFormBefore.contains(previous) { return "VB" }
+        if Self.participleBefore.contains(previous) { return "VBN" }
+        return "VBD"
+    }
+
+    static let tenseSensitiveWords: Set<String> = ["read", "reread", "wound"]
+    static let baseFormBefore: Set<String> = [
+        "to", "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+        "do", "does", "did", "don't", "doesn't", "didn't", "won't", "wouldn't", "can't", "cannot",
+        "couldn't", "shouldn't", "mustn't", "let", "please", "i'll", "you'll", "we'll", "they'll", "he'll", "she'll",
+    ]
+    static let participleBefore: Set<String> = [
+        "have", "has", "had", "having", "i've", "you've", "we've", "they've", "be", "been", "being",
+        "is", "are", "was", "were", "am", "get", "got", "gets", "getting",
+    ]
 
     // MARK: - Dictionary Parsing
 
